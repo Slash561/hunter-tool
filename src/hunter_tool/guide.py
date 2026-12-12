@@ -395,12 +395,26 @@ CHEATS = [
               "Skills you use (for example calls) have a waiting time.",
               "The remaining waiting time of every skill is set to 0."),
     CheatInfo("More Tents and Stands",
-              "Each reserve allows only a few tents, tripods and blinds of each type.",
+              "Each reserve allows only a few tents, tripods and blinds of each type, and placing one "
+              "takes it out of your inventory.",
               "Every limit of 2 or more is raised to 999 (the remote caller keeps its limit of 1). Hunter Tool "
-              "repeats this after you change reserves."),
+              "repeats this after you change reserves. When you place a structure or decoy, the game removes "
+              "0 instead of 1 from your inventory."),
+    CheatInfo("More Carry Capacity",
+              "You can carry 23 kg plus what your backpack adds; above that you are overweight and slower.",
+              "Your own carry capacity is set to 999 kg. The game sets it again when you load a save or "
+              "change skills; Hunter Tool raises it again every few seconds."),
     CheatInfo("Super Speed",
               "You walk and run at normal speed.",
-              "Your movement per frame is multiplied by the chosen factor; jumps get higher by a quarter of it."),
+              "The velocity the game wants for you is multiplied by the chosen factor before the physics "
+              "engine gets it, so collisions and gravity work as usual. When the game measures your speed "
+              "it gets the normal value back, otherwise the speed would grow every frame. Jumps get higher "
+              "by a quarter of the factor."),
+    CheatInfo("Walk on Water",
+              "In deep water you swim.",
+              "The game checks the water level under you all the time. Hunter Tool never lets you sink "
+              "below it and tells the game you are standing on the ground there, so you walk, stop and "
+              "jump as on land."),
     CheatInfo("Freeze Animals",
               "Animals walk and run around.",
               "The movement of every animal's body is set to 0. Their behavior keeps running, so scared "

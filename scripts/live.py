@@ -68,6 +68,8 @@ def main() -> None:
                     where = sw.addrs[0] if hasattr(sw, "addrs") else getattr(sw, "addr", None)
                     if key == "deploy":
                         extra = "  (limits " + ", ".join(str(sw._read(a)) for a in sw.entries()) + ")"
+                    if key == "carry":
+                        extra = f"  (capacity {sw.value():g} kg + backpack)"
                     if key == "health":
                         extra = "  (health %d/%d)" % sw.health()
                     print(f"  {title:<24} {'ON' if sw.enabled else 'off'}{extra}" + (f"  at {where:#x}" if where else ""))

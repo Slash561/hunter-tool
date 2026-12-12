@@ -214,77 +214,141 @@ def unlimited_ammo(p: GameProcess) -> UnlimitedAmmo:
     return UnlimitedAmmo(p)
 
 
-# --- Super Speed --------------------------------------------------------------
+# --- small assembler with labels (for the larger caves) -------------------------
+def _asm(origin: int, items: list) -> bytes:
+    """Items: bytes | ("L", name) | ("j8", opcode, name) short jump | ("j32", 0x8?, name) near jcc |
+    ("jmpl", name) near jmp to a label |
+    ("rip", prefix, target, imm) instruction with a RIP-relative operand | ("jmp", target)."""
+    def size(it):
+        if isinstance(it, (bytes, bytearray)):
+            return len(it)
+        fixed = {"L": 0, "j8": 2, "j32": 6, "jmp": 5, "jmpl": 5}
+        return fixed[it[0]] if it[0] in fixed else len(it[1]) + 4 + len(it[3])
+    labels, pos = {}, origin
+    for it in items:
+        if not isinstance(it, (bytes, bytearray)) and it[0] == "L":
+            labels[it[1]] = pos
+        pos += size(it)
+    out, pos = bytearray(), origin
+    for it in items:
+        n = size(it)
+        if isinstance(it, (bytes, bytearray)):
+            out += it
+        elif it[0] == "j8":
+            rel = labels[it[2]] - (pos + 2)
+            if not -128 <= rel <= 127:
+                raise ValueError(f"short jump to {it[2]} too far")
+            out += bytes([it[1], rel & 0xFF])
+        elif it[0] == "j32":
+            out += bytes([0x0F, it[1]]) + _rel(pos + 6, labels[it[2]])
+        elif it[0] == "jmp":
+            out += _jmp(pos, it[1])
+        elif it[0] == "jmpl":
+            out += _jmp(pos, labels[it[1]])
+        elif it[0] == "rip":
+            out += it[1] + _rel(pos + n, it[2]) + it[3]
+        pos += n
+    return bytes(out)
+
+
+# --- shared movement location: Freeze Animals and Walk on Water -----------------
 # Own research (2026-12-12, hardware breakpoints while walking): the player character
 # ([player+0x170], as for health) has a movement controller at +0x1AD0. Through
 # the same chain as for Bring Animals you get to its transform entry (0x90 bytes) and
 # from there (+0x68) to the physics body (0x80 bytes) in the list [world+0xE0]. The physics
-# moves this body by velocity · time (location below), the character follows it.
-# At the same spot there is a second body that is only dragged along; Face007 took
-# the first entry of the list, neither is the player in the current build.
-SPEED_SITES = [
+# (Havok) moves each body by velocity · time at the location below (rsi = body).
+SPEED_SITES = [  # (old name: up to v1.2 Super Speed multiplied the movement here)
     # Movement: movaps xmm0,[rsi] ; addps xmm0,xmm8 ; mulps xmm5,xmm6 ; movaps [rbp-30],xmm0
-    ("Speed", "0F 28 06 ?? ?? ?? ?? ?? ?? ?? 0F 29 45 D0 0F 29 6E 10", 3,
+    ("Movement", "0F 28 06 ?? ?? ?? ?? ?? ?? ?? 0F 29 45 D0 0F 29 6E 10", 3,
      bytes.fromhex("410F58C00F59EE")),
 ]
 # test byte [rdi+1AF1],20 ; jne … ; mov rcx,[rdi+Controller] ; lea rdx,[rbp-70] ; call
 CONTROLLER_PATTERN = "F6 87 ?? ?? ?? ?? 20 0F 85 ?? ?? ?? ?? 48 8B 8F ?? ?? ?? ?? 48 8D 55 90 E8"
-SPEED_SLOT = CaveSwitch.DATA          # physics body of the player (8 bytes, 0 = speed off)
-SPEED_VECTOR = CaveSwitch.DATA + 0x10  # factor x, height, factor z, 1 (16-byte aligned)
-PHYS_FLAGS = CaveSwitch.DATA + 0x20    # byte 0: speed on, byte 1: animals frozen
+PLAYER_SLOT = CaveSwitch.DATA          # physics body of the player (8 bytes)
+LEVEL_SLOT = CaveSwitch.DATA + 0x08    # address of the water level at the player (float, wave height after it)
+WATER_HEIGHT = CaveSwitch.DATA + 0x10  # body centre above the feet (float)
+WATER_TOLERANCE = CaveSwitch.DATA + 0x14  # standing on the water: at most this much above the surface (negative float)
+ON_WATER = CaveSwitch.DATA + 0x18      # byte: 1 = the player stands on the water (read by the ground cave)
+PHYS_FLAGS = CaveSwitch.DATA + 0x20    # byte 0: unused (Super Speed up to v1.2), 1: animals frozen, 2: walk on water
+PHYS_TEMP = CaveSwitch.DATA + 0x40     # 16 bytes scratch (16-byte aligned)
 FREEZE_LIST = CaveSwitch.DATA + 0x80   # bodies of the frozen animals (8 bytes per body, 0 = end)
 FREEZE_MAX = 200                       # fits into the 4 KB cave together with the end marker
-SPEED_MAX = 50.0
-JUMP_RATIO = 4.0  # height (jump, uphill) grows along: factor / 4, at least 1 (wish: 20× → 5× as high)
 
-
-def jump_factor(factor: float) -> float:
-    """Factor for the vertical movement. The physics computes position + velocity · time;
-    if the height is multiplied by k, a jump is k times as high but takes the same time.
-    Without it the height stayed at the old pace uphill, and you slid on slopes as if on ice."""
-    return max(1.0, factor / JUMP_RATIO)
+# Walk on Water (own research 2026-12-12): every tick the character asks the water manager
+# for the water level at its position (vtable+8) and stores it in the character
+# ([figure+0x2434], wave height at +0x2438; "feet above the water" at +0x242c, negative
+# means swimming). The pattern below finds the offset of the level.
+WATER_PATTERN = "FF 50 08 F3 0F 10 54 24 34 0F 57 FF 0F 28 CA F3 0F 11 83 ?? ?? ?? ?? F3 0F 5C C8"
+WATER_BODY_HEIGHT = 1.0  # the body centre is 1 m above the feet (measured)
+WATER_STAND = 0.1        # up to 10 cm above the surface still counts as standing on it (waves)
 
 
 def build_physics(cave: int, addrs: list[int]) -> bytes:
-    """Shared cave for Super Speed and Freeze Animals (same location):
-    body of the player → movement times factor; body in the list → movement 0."""
+    """Shared cave at the movement location:
+    - player body and walk on water on: the new height never goes below the water surface,
+      downward speed is then dropped;
+    - body in the freeze list: movement 0."""
     (b,) = addrs
-    slot, vec, lst = cave + SPEED_SLOT, cave + SPEED_VECTOR, cave + FREEZE_LIST
-    c = bytearray()
-    c += b"\x48\x3B\x35" + _rel(cave + len(c) + 7, slot)    # cmp rsi,[slot]
-    c += b"\x75\x0A"                                      # jne list
-    c += b"\x44\x0F\x59\x05" + _rel(cave + len(c) + 8, vec)  # mulps xmm8,[vec]  (distance of this frame)
-    c += b"\xEB\x1E"                                      # jmp original
-    c += b"\x50"                                          # list: push rax
-    c += b"\x48\x8D\x05" + _rel(cave + len(c) + 7, lst)     # lea rax,[list]
-    c += b"\x48\x83\x38\x00"                              # next: cmp qword [rax],0
-    c += b"\x74\x0F"                                      # je done
-    c += b"\x48\x3B\x30"                                  # cmp rsi,[rax]
-    c += b"\x74\x06"                                      # je freeze
-    c += b"\x48\x83\xC0\x08"                              # add rax,8
-    c += b"\xEB\xEF"                                      # jmp next
-    c += b"\x45\x0F\x57\xC0"                              # freeze: xorps xmm8,xmm8
-    c += b"\x58"                                          # done: pop rax
-    c += b"\x41\x0F\x58\xC0\x0F\x59\xEE"                  # original: addps xmm0,xmm8 ; mulps xmm5,xmm6
-    c += _jmp(cave + len(c), b + 7)
-    return _place({0: bytes(c), SPEED_SLOT: b"\0" * 8,
-                   SPEED_VECTOR: struct.pack("<4f", 1.0, 1.0, 1.0, 1.0),
-                   PHYS_FLAGS: b"\0" * 8, FREEZE_LIST: b"\0" * 8})
-
-
-build_speed = build_physics  # old name (tests, scripts)
+    items = [
+        ("rip", b"\x48\x3B\x35", cave + PLAYER_SLOT, b""),       # cmp rsi,[player]
+        ("j32", 0x85, "list"),                                   # jne list
+        ("rip", b"\xF6\x05", cave + PHYS_FLAGS + 2, b"\x01"),    # test byte [water],1
+        ("j32", 0x84, "orig"),                                   # jz original
+        b"\x50",                                                 # push rax
+        ("rip", b"\x48\x8B\x05", cave + LEVEL_SLOT, b""),        # mov rax,[level]
+        b"\x48\x85\xC0",                                         # test rax,rax
+        ("j8", 0x74, "pop"),                                     # jz pop
+        b"\x48\x83\xEC\x10", b"\x0F\x11\x0C\x24",                # sub rsp,10 ; movups [rsp],xmm1
+        b"\xF3\x0F\x10\x08",                                     # movss xmm1,[rax]        level
+        b"\xF3\x0F\x58\x48\x04",                                 # addss xmm1,[rax+4]      + wave
+        ("rip", b"\xF3\x0F\x58\x0D", cave + WATER_HEIGHT, b""),  # addss xmm1,[height]     surface for the body
+        b"\xF3\x0F\x5C\x4E\x04",                                 # subss xmm1,[rsi+4]      = smallest allowed step
+        ("rip", b"\xC6\x05", cave + ON_WATER, b"\x00"),           # mov byte [on water],0
+        ("rip", b"\x0F\x2F\x0D", cave + WATER_TOLERANCE, b""),    # comiss xmm1,[tolerance]
+        ("j8", 0x76, "air"),                                     # jbe (more than 10 cm above: in the air)
+        ("rip", b"\xC6\x05", cave + ON_WATER, b"\x01"),           # mov byte [on water],1
+        ("L", "air"),
+        ("rip", b"\x44\x0F\x29\x05", cave + PHYS_TEMP, b""),     # movaps [temp],xmm8
+        ("rip", b"\x0F\x2F\x0D", cave + PHYS_TEMP + 4, b""),     # comiss xmm1,[temp+4]
+        ("j8", 0x76, "restore"),                                 # jbe restore (not below the water)
+        ("rip", b"\xF3\x0F\x11\x0D", cave + PHYS_TEMP + 4, b""), # movss [temp+4],xmm1
+        ("rip", b"\x44\x0F\x28\x05", cave + PHYS_TEMP, b""),     # movaps xmm8,[temp]
+        b"\x0F\x57\xC9",                                         # xorps xmm1,xmm1
+        b"\x0F\x2F\x4E\x64", ("j8", 0x76, "v2"),                 # comiss xmm1,[rsi+64] ; jbe
+        b"\xF3\x0F\x11\x4E\x64",                                 # movss [rsi+64],xmm1   (falling speed 0)
+        ("L", "v2"),
+        b"\x0F\x2F\x4E\x44", ("j8", 0x76, "restore"),            # comiss xmm1,[rsi+44] ; jbe
+        b"\xF3\x0F\x11\x4E\x44",                                 # movss [rsi+44],xmm1
+        ("L", "restore"),
+        b"\x0F\x10\x0C\x24", b"\x48\x83\xC4\x10",                # movups xmm1,[rsp] ; add rsp,10
+        ("L", "pop"), b"\x58",                                   # pop rax
+        ("jmpl", "orig"),
+        ("L", "list"), b"\x50",                                  # push rax
+        ("rip", b"\x48\x8D\x05", cave + FREEZE_LIST, b""),       # lea rax,[list]
+        ("L", "next"), b"\x48\x83\x38\x00",                      # cmp qword [rax],0
+        ("j8", 0x74, "done"),
+        b"\x48\x3B\x30", ("j8", 0x74, "freeze"),                 # cmp rsi,[rax] ; je freeze
+        b"\x48\x83\xC0\x08", ("j8", 0xEB, "next"),               # add rax,8 ; jmp next
+        ("L", "freeze"), b"\x45\x0F\x57\xC0",                    # xorps xmm8,xmm8
+        ("L", "done"), b"\x58",                                  # pop rax
+        ("L", "orig"), b"\x41\x0F\x58\xC0\x0F\x59\xEE",          # addps xmm0,xmm8 ; mulps xmm5,xmm6
+        ("jmp", b + 7),
+    ]
+    return _place({0: _asm(cave, items), PLAYER_SLOT: b"\0" * 16,
+                   WATER_HEIGHT: struct.pack("<ff", WATER_BODY_HEIGHT, -WATER_STAND), ON_WATER: b"\0" * 8,
+                   PHYS_FLAGS: b"\0" * 8, PHYS_TEMP: b"\0" * 16, FREEZE_LIST: b"\0" * 8})
 
 
 class PhysicsSite(CaveSwitch):
-    """The movement location, shared by Super Speed and Freeze Animals.
-    The jump into the cave stays as long as at least one of the two is on."""
+    """The movement location, shared by Freeze Animals and Walk on Water.
+    The jump into the cave stays as long as at least one of them is on."""
 
-    SPEED, FREEZE = 0, 1
+    FREEZE, WATER = 1, 2
 
     def __init__(self, p: GameProcess):
         super().__init__(p, SPEED_SITES, build_physics)
         if self.cave is not None:
-            code = build_physics(self.cave, self.addrs)[:SPEED_SLOT]
+            code = build_physics(self.cave, self.addrs)[:PLAYER_SLOT]
             if p.read(self.cave, len(code)) != code:
                 # cave of an older Hunter Tool version: reset it, rebuild later
                 CaveSwitch.set(self, False)
@@ -299,7 +363,7 @@ class PhysicsSite(CaveSwitch):
             self.p.write(self.cave + PHYS_FLAGS + i, b"\1")
         elif self.cave is not None and self.enabled:
             self.p.write(self.cave + PHYS_FLAGS + i, b"\0")
-            if self.p.read(self.cave + PHYS_FLAGS, 2) == b"\0\0":
+            if self.p.read(self.cave + PHYS_FLAGS, 3) == b"\0\0\0":
                 CaveSwitch.set(self, False)
 
 
@@ -333,71 +397,240 @@ def body_of(p: GameProcess, ctrl: int) -> tuple[int, tuple, int]:
     return entry, pos, nr
 
 
-class SuperSpeed:
-    """Super Speed with an adjustable factor (1–50); jumping and uphill grow along."""
+def _controller_offset(p: GameProcess) -> int:
+    hits = p.scan_module(GAME_EXE, CONTROLLER_PATTERN)
+    if len(hits) != 1:
+        raise LiveError(f"Movement controller not found uniquely ({len(hits)} matches).")
+    return struct.unpack("<i", p.read(hits[0] + 16, 4))[0]
+
+
+class _PlayerParts:
+    """Finds character, movement controller and physics body of the player."""
 
     def __init__(self, p: GameProcess):
         self.p = p
-        self.site = physics_site(p)
         self.glob = _player_global(p)
-        hits = p.scan_module(GAME_EXE, CONTROLLER_PATTERN)
-        if len(hits) != 1:
-            raise LiveError(f"Movement controller not found uniquely ({len(hits)} matches).")
-        self.ctrl_offset = struct.unpack("<i", p.read(hits[0] + 16, 4))[0]
+        self.ctrl_offset = _controller_offset(p)
+
+    def find(self) -> tuple[int, int, int]:
+        """(character, controller, physics body); LiveError if not in a reserve."""
+        p = self.p
+        try:
+            figure = player_figure(p, self.glob)
+            ctrl = p.read_pointer(figure + self.ctrl_offset)
+            return figure, ctrl, body_of(p, ctrl)[0]
+        except OSError:
+            raise LiveError("Player character not found. Are you already in a reserve?") from None
+
+
+# --- Super Speed --------------------------------------------------------------
+# Own research (2026-12-12/13, v1.3). Up to v1.2 the movement of the physics body was
+# multiplied (location above). The physics then still believed the player was slow:
+# at 20× you ended up deep in a rock after one frame and were pushed out hard, and
+# sliding on slopes (gravity) was multiplied as well.
+# Now: every frame the game writes the velocity it wants for the player into the movement
+# controller ([ctrl+0x3C], exe+0x6fcb82); the controller update (exe+0x25a7c0) copies it into
+# the input of Havok's hknpCharacterRigidBody. We multiply this copy, so Havok moves the player
+# at the real higher velocity (collisions work, gravity stays normal).
+# The game computes the next wanted velocity from the measured one (GetVelocity of the
+# controller, exe+0x23c5b0, reads [body+0x40]); multiplying alone made the speed run away
+# within a fraction of a second. So for the player GetVelocity returns the measured velocity
+# divided by the factor: the game sees its normal pace.
+# The start of GetVelocity is the location of the collecting hook (Bring Animals, Freeze
+# Animals), so we patch further down, where the body address is in r9+rcx.
+SPEED_INPUT = bytes.fromhex("0F295D70") + bytes.fromhex("4C8B8BC0000000")  # movaps [rbp+70],xmm3 ; mov r9,[rbx+C0]
+SPEED_MEASURED = bytes.fromhex("418B440948") + bytes.fromhex("894208")     # mov eax,[r9+rcx+48] ; mov [rdx+8],eax
+SPEED_SITES_V2 = [
+    ("Speed input", "0F 14 D9 0F 16 DD ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 4D 8B 41 20 49 63 41 10", 6, SPEED_INPUT),
+    ("Speed measure", "4C 8B 40 20 48 63 40 10 48 8D 0C C0 49 8B 40 20 48 03 C9 4C 63 4C C8 68 49 8B 88 E0 00 00 00 "
+                      "49 C1 E1 07 41 8B 44 09 40 89 02 41 8B 44 09 44 89 42 04 ?? ?? ?? ?? ?? ?? ?? ?? 48 8B C2 C3",
+     0x32, SPEED_MEASURED),
+]
+SPEED_CTRL = CaveSwitch.DATA          # movement controller of the player (8 bytes)
+SPEED_BODY = CaveSwitch.DATA + 0x08   # physics body of the player (8 bytes)
+SPEED_VECTOR = CaveSwitch.DATA + 0x10  # factor x, height, factor z, 1 (16-byte aligned)
+SPEED_INVERSE = CaveSwitch.DATA + 0x20  # 1 / the same
+SPEED_MAX = 50.0
+JUMP_RATIO = 4.0  # jump height grows along: factor / 4, at least 1 (wish: 20× → 5× as high)
+
+
+def jump_factor(factor: float) -> float:
+    """Factor for the vertical velocity. The jump height grows with the square of the
+    take-off velocity, so for a jump factor/4 times as high the velocity gets the root of it.
+    (Tested in the game at 3× all directions: the jump was far too high.)"""
+    return math.sqrt(max(1.0, factor / JUMP_RATIO))
+
+
+def build_speed(cave: int, addrs: list[int]) -> bytes:
+    a_in, a_measure = addrs
+    first = _asm(cave, [
+        ("rip", b"\x48\x3B\x1D", cave + SPEED_CTRL, b""),     # cmp rbx,[ctrl]
+        ("j8", 0x75, "orig"),                                  # jne original
+        ("rip", b"\x0F\x59\x1D", cave + SPEED_VECTOR, b""),   # mulps xmm3,[vector]
+        ("L", "orig"), SPEED_INPUT,
+        ("jmp", a_in + len(SPEED_INPUT)),
+    ])
+    at = cave + 0x100
+    items = [SPEED_MEASURED,
+             b"\x4A\x8D\x04\x09",                                       # lea rax,[rcx+r9]
+             ("rip", b"\x48\x3B\x05", cave + SPEED_BODY, b""),          # cmp rax,[body]
+             ("j8", 0x75, "back"),
+             b"\x48\x83\xEC\x10", b"\x0F\x11\x04\x24"]                  # sub rsp,10 ; movups [rsp],xmm0
+    for i in range(3):
+        items += [b"\xF3\x0F\x10\x42" + bytes([4 * i]),                 # movss xmm0,[rdx+i]
+                  ("rip", b"\xF3\x0F\x59\x05", cave + SPEED_INVERSE + 4 * i, b""),  # mulss xmm0,[inverse+i]
+                  b"\xF3\x0F\x11\x42" + bytes([4 * i])]                 # movss [rdx+i],xmm0
+    items += [b"\x0F\x10\x04\x24", b"\x48\x83\xC4\x10",                 # movups xmm0,[rsp] ; add rsp,10
+              ("L", "back"), ("jmp", a_measure + len(SPEED_MEASURED))]
+    return _place({0: first, 0x100: _asm(at, items), SPEED_CTRL: b"\0" * 16,
+                   SPEED_VECTOR: struct.pack("<4f", 1, 1, 1, 1), SPEED_INVERSE: struct.pack("<4f", 1, 1, 1, 1)})
+
+
+class SuperSpeed(CaveSwitch):
+    """Super Speed with an adjustable factor (1–50); the jump grows along."""
+
+    def __init__(self, p: GameProcess):
+        super().__init__(p, SPEED_SITES_V2, build_speed)
+        self.parts = _PlayerParts(p)
+        if self.enabled:  # cave of another version: reset it, rebuild later
+            code = build_speed(self.cave, self.addrs)[:SPEED_CTRL]
+            if p.read(self.cave, len(code)) != code:
+                CaveSwitch.set(self, False)
+                self.cave = None
         self.factor = self.read_factor() if self.enabled else 5.0
-
-    @property
-    def cave(self) -> int | None:
-        return self.site.cave
-
-    @property
-    def enabled(self) -> bool:
-        return self.site.flag(PhysicsSite.SPEED)
+        # Up to v1.2 Super Speed sat in the shared movement cave: PhysicsSite resets
+        # such an old cave when it is created.
+        physics_site(p)
 
     def read_factor(self) -> float:
         return round(struct.unpack("<f", self.p.read(self.cave + SPEED_VECTOR, 4))[0], 2)
 
     def set(self, on: bool) -> None:
         if on:
-            entry = self.player_body()  # check first: error if the player cannot be found
-            self.site.use(PhysicsSite.SPEED, True)
+            _, ctrl, body = self.parts.find()  # check first: error if the player cannot be found
+            super().set(True)
             self.set_factor(self.factor)
-            self.p.write(self.cave + SPEED_SLOT, struct.pack("<Q", entry))
+            self.p.write(self.cave + SPEED_CTRL, struct.pack("<QQ", ctrl, body))
             return
-        if self.cave is not None and self.site.enabled:
-            self.p.write(self.cave + SPEED_SLOT, b"\0" * 8)  # first: stop speeding up the player
-        self.site.use(PhysicsSite.SPEED, False)
+        if self.cave is not None and self.enabled:
+            self.p.write(self.cave + SPEED_CTRL, b"\0" * 16)
+        super().set(False)
 
     def set_factor(self, factor: float) -> None:
         self.factor = max(1.0, min(SPEED_MAX, float(factor)))
         if self.enabled:
-            self.p.write(self.cave + SPEED_VECTOR,
-                         struct.pack("<4f", self.factor, jump_factor(self.factor), self.factor, 1.0))
-
-    def player_body(self) -> int:
-        """Address of the physics body that moves the player."""
-        p = self.p
-        try:
-            figure = player_figure(p, self.glob)
-            return body_of(p, p.read_pointer(figure + self.ctrl_offset))[0]
-        except OSError:
-            raise LiveError("Player character not found. Are you already in a reserve?") from None
+            f, h = self.factor, jump_factor(self.factor)
+            self.p.write(self.cave + SPEED_VECTOR, struct.pack("<8f", f, h, f, 1.0, 1 / f, 1 / h, 1 / f, 1.0))
 
     def track(self) -> bool:
-        """Registers the player body. True if found."""
+        """Registers controller and body of the player. True if found."""
         if not self.enabled:
             return False
         try:
-            entry = self.player_body()
+            _, ctrl, body = self.parts.find()
         except LiveError:
             return False
-        if self.p.read_pointer(self.cave + SPEED_SLOT) != entry:
-            self.p.write(self.cave + SPEED_SLOT, struct.pack("<Q", entry))
+        if self.p.read(self.cave + SPEED_CTRL, 16) != struct.pack("<QQ", ctrl, body):
+            self.p.write(self.cave + SPEED_CTRL, struct.pack("<QQ", ctrl, body))
         return True
 
     def maintain(self) -> None:
         """Call regularly: finds the player again after a reserve change or reload."""
         self.track()
+
+
+# --- Walk on Water --------------------------------------------------------------
+# The shared movement cave keeps the player on the surface (see build_physics). Havok
+# then thinks the player is in the air: no braking, he kept running after letting go
+# of the key ("like on ice", tested 2026-12-13). The game asks IsOnGround(controller)
+# (exe+0x240b20: support state [ctrl+0x61] == 2, 5 callers, all character code, e.g. the
+# braking at exe+0x6fc6be). For the player on the water it answers yes.
+# Jumping is decided by Havok's character state machine: the controller update passes
+# "supported" (2) or not (0) in its input (exe+0x25a9d7, from [ctrl+0x61]). On the water we
+# pass 2 as well (found with read breakpoints on [ctrl+0x61] while jumping, 2026-12-13).
+GROUND_SITES = [("On ground", "?? ?? ?? ?? ?? ?? ?? ?? CC CC CC CC CC CC CC CC 80 B9 ?? ?? 00 00 00 74 ?? "
+                 "4C 63 89 ?? ?? 00 00 45 32 C0", 0, bytes.fromhex("807961020F94C0C3")),
+                ("Supported", "?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 40 88 75 F1 41 0F B6 46 01 88 45 B8", 0,
+                 bytes.fromhex("B802000000384361 0F44F0".replace(" ", "")))]
+GROUND_CTRL = CaveSwitch.DATA          # movement controller of the player (8 bytes)
+GROUND_FLAG = CaveSwitch.DATA + 0x08   # address of the byte ON_WATER in the movement cave (8 bytes)
+
+
+def build_ground(cave: int, addrs: list[int]) -> bytes:
+    items = [
+        ("rip", b"\x48\x3B\x0D", cave + GROUND_CTRL, b""),  # cmp rcx,[ctrl]
+        ("j8", 0x75, "orig"),
+        ("rip", b"\x48\x8B\x05", cave + GROUND_FLAG, b""),  # mov rax,[flag]
+        b"\x48\x85\xC0", ("j8", 0x74, "orig"),             # test rax,rax ; jz
+        b"\x80\x38\x00", ("j8", 0x74, "orig"),             # cmp byte [rax],0 ; je
+        b"\xB0\x01\xC3",                                   # mov al,1 ; ret
+        ("L", "orig"), GROUND_SITES[0][3],                  # cmp byte [rcx+61],2 ; sete al ; ret
+    ]
+    at = cave + 0x100
+    support = [
+        GROUND_SITES[1][3],                                 # mov eax,2 ; cmp [rbx+61],al ; cmove esi,eax
+        ("rip", b"\x48\x3B\x1D", cave + GROUND_CTRL, b""),  # cmp rbx,[ctrl]
+        ("j8", 0x75, "back"),
+        b"\x51",                                            # push rcx
+        ("rip", b"\x48\x8B\x0D", cave + GROUND_FLAG, b""),  # mov rcx,[flag]
+        b"\x48\x85\xC9", ("j8", 0x74, "pop"),             # test rcx,rcx ; jz
+        b"\x80\x39\x00", ("j8", 0x74, "pop"),             # cmp byte [rcx],0 ; je
+        b"\x8B\xF0",                                       # mov esi,eax  (supported = 2)
+        ("L", "pop"), b"\x59",                              # pop rcx
+        ("L", "back"), ("jmp", addrs[1] + len(GROUND_SITES[1][3])),
+    ]
+    return _place({0: _asm(cave, items), 0x100: _asm(at, support), GROUND_CTRL: b"\0" * 16})
+
+
+class WalkOnWater:
+    """Switch "Walk on Water": the player never sinks below the water surface and walks
+    on it as on the ground."""
+
+    def __init__(self, p: GameProcess):
+        self.p = p
+        self.site = physics_site(p)
+        self.ground = CaveSwitch(p, GROUND_SITES, build_ground)
+        self.parts = _PlayerParts(p)
+        hits = p.scan_module(GAME_EXE, WATER_PATTERN)
+        if len(hits) != 1:
+            raise LiveError(f"Water level: code location not found uniquely ({len(hits)} matches). "
+                            "A game update has probably changed it.")
+        self.level_offset = struct.unpack("<i", p.read(hits[0] + 19, 4))[0]
+
+    @property
+    def enabled(self) -> bool:
+        return self.site.flag(PhysicsSite.WATER)
+
+    def _write(self, figure: int, ctrl: int, body: int) -> None:
+        want = struct.pack("<QQ", body, figure + self.level_offset)
+        if self.p.read(self.site.cave + PLAYER_SLOT, 16) != want:
+            self.p.write(self.site.cave + PLAYER_SLOT, want)
+        if self.ground.enabled:
+            want = struct.pack("<QQ", ctrl, self.site.cave + ON_WATER)
+            if self.p.read(self.ground.cave + GROUND_CTRL, 16) != want:
+                self.p.write(self.ground.cave + GROUND_CTRL, want)
+
+    def set(self, on: bool) -> None:
+        if on:
+            figure, ctrl, body = self.parts.find()
+            self.site.use(PhysicsSite.WATER, True)
+            self.ground.set(True)
+            self._write(figure, ctrl, body)
+            return
+        self.ground.set(False)
+        self.site.use(PhysicsSite.WATER, False)
+
+    def maintain(self) -> None:
+        """Call regularly: finds the player again after a reserve change or reload."""
+        if not self.enabled:
+            return
+        try:
+            figure, ctrl, body = self.parts.find()
+        except LiveError:
+            return
+        if not self.ground.enabled:  # e.g. the movement cave was rebuilt by Freeze Animals
+            self.ground.set(True)
+        self._write(figure, ctrl, body)
 
 
 # --- Freeze Animals -------------------------------------------------------------
@@ -580,10 +813,19 @@ DEPLOY_LIST = 0xA0
 DEPLOY_ENTRY = 0x20
 DEPLOY_LIMIT = 999
 DEPLOY_MIN = 2  # limit 1 (remote caller) stays as it is
+# Keep placed items in the inventory (own research 2026-12-12, execution breakpoints
+# on all callers of RemoveItem while placing a tent, a feeder and a decoy): the
+# placement function (exe+0x794c50, all structures and decoys) calls RemoveItem(item, 1)
+# at exe+0x794d6d. We pass 0 instead of 1 (``mov edx,1`` → ``xor edx,edx ; nop``), as for the ammo stock.
+KEEP_PATTERN = "8B 8B 94 01 00 00 ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 83 E8 01 00 00 80 78 24 00"
+KEEP_OFFSET = 6
+KEEP_ORIGINAL = bytes.fromhex("BA01000000")  # mov edx,1
+KEEP_PATCHED = bytes.fromhex("31D20F1F00")   # xor edx,edx ; nop dword [rax]
 
 
 class MoreDeployables:
-    """Switch "More Tents and Stands": limits per reserve to 999.
+    """Switch "More Tents and Stands": limits per reserve to 999, and placed items
+    stay in the inventory.
 
     The original values are also stored in ``deployables-cache.json`` (with PID), so that
     Hunter Tool can reset them even after a crash while switched on."""
@@ -599,6 +841,10 @@ class MoreDeployables:
         h = hits[0]
         self.glob = h + 7 + struct.unpack("<i", p.read(h + 3, 4))[0]
         self.offset = struct.unpack("<i", p.read(h + 10, 4))[0]
+        try:
+            self.keep = CodeSwitch(p, KEEP_PATTERN, KEEP_OFFSET, KEEP_ORIGINAL, KEEP_PATCHED)
+        except LiveError as e:
+            raise LiveError(f"Placed items: {e}") from None
         self.originals: dict[int, int] = self._load_cache()
         try:  # still switched on from an earlier Hunter Tool start?
             self.want = self.enabled
@@ -635,10 +881,14 @@ class MoreDeployables:
         self.cache.write_text(json.dumps({"pid": self.p.pid,
                                           "originals": {hex(a): v for a, v in self.originals.items()}}))
 
-    @property
-    def enabled(self) -> bool:
+    def _limits_raised(self) -> bool:
         changed = [a for a in self.entries() if a in self.originals]
         return bool(changed) and all(self._read(a) == DEPLOY_LIMIT for a in changed)
+
+    @property
+    def enabled(self) -> bool:
+        # placed items kept: also in the main menu, where there are no limits
+        return self.keep.enabled or self._limits_raised()
 
     def _apply(self) -> None:
         entries = self.entries()
@@ -658,7 +908,9 @@ class MoreDeployables:
             if not self.entries():
                 raise LiveError("No structure limits found. Are you already in a reserve?")
             self._apply()
+            self.keep.set(True)
             return
+        self.keep.set(False)
         entries = set(self.entries())
         for a, v in self.originals.items():
             if a in entries and self._read(a) == DEPLOY_LIMIT:
@@ -668,8 +920,86 @@ class MoreDeployables:
 
     def maintain(self) -> None:
         """Call regularly: after a reserve change, raise the new limits again."""
-        if self.want and self.entries() and not self.enabled:
+        if self.want and self.entries() and not self._limits_raised():
             self._apply()
+
+
+# --- More Carry Capacity --------------------------------------------------------
+# Own research (2026-12-12): the inventory is [[global]+0x28] (the same pointer that
+# RemoveItem loads). GetCarryCapacity (exe+0x767870) returns the capacity of the
+# equipped backpack + the carry capacity of the player (float, 23 kg without skills).
+# The overweight check compares the weight of all items with this sum. Writing the float
+# takes effect right away; the game sets it again when skills change or a save loads,
+# so maintain() raises it again.
+INVENTORY_PATTERN = "8B C1 44 8B C2 48 8B 0D ?? ?? ?? ?? 8B D0 48 83 C1 28 E9"
+CARRY_PATTERN = ("48 81 C1 80 02 00 00 E8 ?? ?? ?? ?? 8B D0 48 8B CB E8 ?? ?? ?? ?? "
+                 "F3 0F 58 83 ?? ?? ?? ?? 48 83 C4 20 5B C3")
+CARRY_VALUE = 999.0
+CARRY_MIN = 1.0  # plausibility check: a real carry capacity is between 1 and 999 kg
+
+
+class MoreCarryCapacity:
+    """Switch "More Carry Capacity": carry capacity of the player to 999 kg."""
+
+    def __init__(self, p: GameProcess):
+        self.p = p
+        hits = p.scan_module(GAME_EXE, INVENTORY_PATTERN)
+        cap = p.scan_module(GAME_EXE, CARRY_PATTERN)
+        if len(hits) != 1 or len(cap) != 1:
+            raise LiveError(f"Carry capacity: code location not found uniquely ({len(hits)}/{len(cap)} matches). "
+                            "A game update has probably changed it.")
+        h = hits[0]
+        self.glob = h + 12 + struct.unpack("<i", p.read(h + 8, 4))[0]
+        self.inv_offset = p.read(h + 17, 1)[0]
+        self.offset = struct.unpack("<i", p.read(cap[0] + 26, 4))[0]
+        self.original: float | None = None
+        try:
+            self.want = self.enabled
+        except OSError:
+            self.want = False
+
+    def address(self) -> int:
+        base = self.p.read_pointer(self.glob)
+        if not base:
+            raise OSError("no inventory")
+        return base + self.inv_offset + self.offset
+
+    def value(self) -> float:
+        return struct.unpack("<f", self.p.read(self.address(), 4))[0]
+
+    @property
+    def enabled(self) -> bool:
+        return self.value() == CARRY_VALUE
+
+    def set(self, on: bool) -> None:
+        self.want = on
+        try:
+            cur = self.value()
+        except OSError:
+            if on:
+                raise LiveError("Inventory not found. Are you already in a reserve?") from None
+            return
+        if on:
+            if not CARRY_MIN <= cur <= CARRY_VALUE:
+                raise LiveError("Inventory not found. Are you already in a reserve?")
+            if cur != CARRY_VALUE:
+                self.original = cur
+            self.p.write(self.address(), struct.pack("<f", CARRY_VALUE))
+        elif cur == CARRY_VALUE:
+            # Without a known original (tool restarted while on) the base value without skills.
+            self.p.write(self.address(), struct.pack("<f", self.original or 23.0))
+
+    def maintain(self) -> None:
+        """Call regularly: the game sets the value again after loading or a skill change."""
+        if not self.want:
+            return
+        try:
+            cur = self.value()
+        except OSError:
+            return
+        if cur != CARRY_VALUE and CARRY_MIN <= cur < CARRY_VALUE:
+            self.original = cur
+            self.p.write(self.address(), struct.pack("<f", CARRY_VALUE))
 
 
 # --- all together ---------------------------------------------------------------
@@ -680,9 +1010,12 @@ SWITCHES = [
     ("sway", "No Sway", "Your scope stays steady in every stance.", no_sway),
     ("cooldown", "Instant Cooldown", "Skills with a cooldown are ready again right away.", instant_cooldown),
     ("deploy", "More Tents and Stands",
-     f"Tents, ground blinds, tree stands, feeders and decoys: up to {DEPLOY_LIMIT} per reserve.",
+     f"Tents, blinds, stands, feeders and decoys: up to {DEPLOY_LIMIT} per reserve, "
+     "and placing them doesn't use them up.",
      MoreDeployables),
+    ("carry", "More Carry Capacity", "Carry up to 999 kg without being overweight.", MoreCarryCapacity),
     ("speed", "Super Speed", "You move faster in every stance and jump higher.", SuperSpeed),
+    ("water", "Walk on Water", "Walk across lakes and rivers instead of swimming.", WalkOnWater),
     # shown on the page in the section "Animals", not with the gameplay cheats
     ("freeze", "Freeze Animals", "Animals near you stay where they are. Your dog keeps moving.",
      FreezeAnimals),
