@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec
+screenshots/
+downloads/
+
+# private notes and tools, not part of the public repository
+CLAUDE.md
+.claude/
