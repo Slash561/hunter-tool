@@ -4,8 +4,8 @@ A toolbox for *theHunter: Call of the Wild* on Windows. **Single player only.**
 
 - **Cheats** that work live while you play: add money, experience, skill points, perk points and
   weapon score (or reset them to 0), unlimited health, unlimited ammo, no sway, instant cooldown,
-  more tents and stands, super speed (2× to 50×), animals that ignore you, freeze animals, and
-  bring animals to a spot.
+  more tents and stands (placing them doesn't use them up), more carry capacity, super speed
+  (2× to 50×), walk on water, animals that ignore you, freeze animals, and bring animals to a spot.
 - **Great Ones & Diamonds**: turn the animals of a reserve in your save into Great Ones, diamonds
   and rare fur colors. Every change can be undone, one by one and in any order.
 - **Population**: how many animals of each species are on a reserve right now, with Great Ones,
