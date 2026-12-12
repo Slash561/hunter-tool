@@ -48,13 +48,14 @@ if (-not $Publish) { return }
 $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
 if (-not $gh) { $gh = 'C:\Program Files\GitHub CLI\gh.exe' }
 $notes = Join-Path $project 'build\release-notes.md'
-@"
+$text = @"
 **Download:** ``Hunter-Tool-$version.zip`` below. Unpack it anywhere and double-click ``Hunter Tool.exe``.
 No installation and no Python needed.
 
 Windows may warn that the app is from an unknown publisher: click **More info**, then **Run anyway**.
 Single player only. See the [README](https://github.com/Slash561/hunter-tool#readme) for what it does.
-"@ | Out-File $notes -Encoding utf8
+"@
+[IO.File]::WriteAllText($notes, $text)  # UTF-8 without BOM (Out-File would add one)
 & $gh release create "v$version" $zip --title "Hunter Tool $version" --notes-file $notes
 if ($LASTEXITCODE) { throw 'Could not create the release.' }
 Write-Host "Released v$version"
