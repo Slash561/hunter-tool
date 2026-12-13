@@ -785,9 +785,9 @@ class MainWindow(QMainWindow):
         self.pages = [
             Page("Overview", "Your game at a glance."),
             Page("Cheats", "Change your stats and switch on cheats while you play. "
-                           "Everything takes effect immediately. Single player only."),
+                           "Everything takes effect immediately."),
             Page("Great Ones & Diamonds", "Turn the animals in your save into Great Ones, diamonds and "
-                                          "rare fur colors. Single player only."),
+                                          "rare fur colors."),
             Page("Population", "Every animal on a reserve, counted from your save. The page updates by itself "
                                "whenever the game saves."),
             Page("Field Guide", "How the game decides where animals are, how they sense you, and how "
@@ -1001,7 +1001,7 @@ class MainWindow(QMainWindow):
         if not self.status.game_running:
             p.section("Connection", [_row(
                 "Game not running",
-                "Start theHunter: Call of the Wild and load a single-player save. Then connect here.",
+                "Start theHunter: Call of the Wild and load a save. Then connect here.",
                 value="Not connected", value_cls="secondary")])
             return
         if values is None:
@@ -1009,8 +1009,7 @@ class MainWindow(QMainWindow):
                           tooltip="Finds your player data in the running game.")
             btn.setEnabled(not self.live_connecting)
             btn.clicked.connect(self.live_connect)
-            detail = ("Load a single-player save first and wait until you are standing in the reserve. "
-                      "Don't use it in multiplayer.")
+            detail = "Load a save first and wait until you are standing in the reserve."
             p.section("Connection", [_row("Connect to the game", detail, btn)],
                       note=f"{Icons_text('bad')} {self.live_error}" if self.live_error else None,
                       note_cls="bad")
@@ -2198,8 +2197,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About Hunter Tool",
-            f"<b>Hunter Tool {__version__}</b><br>A toolbox for theHunter: Call of the Wild.<br>"
-            "Single player only.",
+            f"<b>Hunter Tool {__version__}</b><br>A toolbox for theHunter: Call of the Wild.",
         )
 
 

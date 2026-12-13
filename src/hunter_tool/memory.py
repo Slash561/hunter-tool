@@ -1,7 +1,6 @@
 """Access to the memory of the running game (read, write, search).
 
 Uses only Windows functions from kernel32 (via ctypes), no third-party programs.
-Meant for single player only.
 """
 
 from __future__ import annotations

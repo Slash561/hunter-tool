@@ -10,8 +10,6 @@ How it works:
 - Teleport: the game does not take over a new position right away (the animal AI holds
   a standing animal in place). So the target position is written again and again for
   ~2 seconds until the game takes it over. After that the animal moves normally.
-
-Single player only.
 """
 
 from __future__ import annotations

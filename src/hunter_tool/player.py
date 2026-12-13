@@ -21,7 +21,6 @@ All switches can be turned off and on again at any time. Even if Hunter Tool
 crashes, it finds the locations again on the next connect (patterns with wildcards)
 and can reset them.
 
-Single player only.
 """
 
 from __future__ import annotations

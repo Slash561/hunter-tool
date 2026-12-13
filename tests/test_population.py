@@ -41,17 +41,21 @@ class ScoringTest(unittest.TestCase):
         self.assertEqual(P.best_medal("red_deer", P.FEMALE), -1)
         self.assertEqual(P.medal_for("gray_wolf", 38.99), P.GOLD)
 
-    def test_diamond_floor(self):
-        """Top animals that can become diamonds never land just below (gray wolf: spread up to 38.9)."""
+    def test_medal_floor(self):
+        """Top animals always get the best medal of their sex and never land just below
+        (gray wolf males: spread up to 38.9; Canada goose females: half were silver, not gold)."""
         rng = random.Random(2)
+        self.assertEqual(P.medal_floor("gray_wolf", P.MALE), 39.0)
+        self.assertEqual(P.medal_floor("gray_wolf", P.FEMALE), 32.0)
+        self.assertIsNone(P.medal_floor("red_deer", P.FEMALE))
         for species in P._data()["species"]:
             for g in (P.MALE, P.FEMALE):
-                sc, m = P.scoring(species, g), P.medals(species)
-                if not (sc and sc.has_trophy and m and P.can_be_diamond(species, g)):
+                sc, best = P.scoring(species, g), P.best_medal(species, g)
+                if not (sc and sc.has_trophy and best is not None and best >= 0):
                     continue
                 for _ in range(50):
-                    w, s = P.top_trophy(sc, rng, m[P.DIAMOND])
-                    self.assertEqual(P.medal_for(species, s), P.DIAMOND, (species, g, s))
+                    w, s = P.top_trophy(sc, rng, P.medal_floor(species, g))
+                    self.assertEqual(P.medal_for(species, s), best, (species, g, s))
                     self.assertLessEqual(s, sc.score_high)
 
     def test_reserve_table(self):

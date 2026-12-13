@@ -155,6 +155,14 @@ def best_medal(species: str, gender: int) -> int | None:
     return medal_for(species, sc.score_high)
 
 
+def medal_floor(species: str, gender: int) -> float | None:
+    """Lowest score of the best medal this sex can reach (diamond, or gold/silver where
+    that is the best), so every top animal really gets the medal the page promises.
+    Without it, the spread of the points put e.g. half the Canada goose females one medal lower."""
+    m, best = medals(species), best_medal(species, gender)
+    return m[best] if m and best is not None and best >= 0 else None
+
+
 def can_be_diamond(species: str, gender: int) -> bool:
     """Can an animal of this sex become a diamond? Without medal data: yes, as before."""
     best = best_medal(species, gender)
@@ -615,9 +623,7 @@ def make_top_animals(save_dir: Path, backup_root: Path, reserve: int, species: s
                 rec["great_one"] = True
             else:
                 if top:
-                    g = a["Gender"].value
-                    m = medals(species)
-                    w, s = top_trophy(sc_by[g], rng, m[DIAMOND] if m and can_be_diamond(species, g) else None)
+                    w, s = top_trophy(sc_by[a["Gender"].value], rng, medal_floor(species, a["Gender"].value))
                 if furs:
                     seed = seed_from(species, a["Gender"].value, furs, rng)
             if go or top:

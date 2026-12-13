@@ -25,7 +25,7 @@ $folder = Join-Path $project "dist\$name"
 Copy-Item LICENSE (Join-Path $folder 'LICENSE.txt')
 Copy-Item THIRD_PARTY_NOTICES.md (Join-Path $folder 'THIRD_PARTY_NOTICES.txt')
 @"
-Hunter Tool $version - a toolbox for theHunter: Call of the Wild (single player)
+Hunter Tool $version - a toolbox for theHunter: Call of the Wild
 
 Start:      double-click "Hunter Tool.exe" in this folder.
             Windows may warn that the app is from an unknown publisher:
@@ -53,7 +53,7 @@ $text = @"
 No installation and no Python needed.
 
 Windows may warn that the app is from an unknown publisher: click **More info**, then **Run anyway**.
-Single player only. See the [README](https://github.com/Slash561/hunter-tool#readme) for what it does.
+See the [README](https://github.com/Slash561/hunter-tool#readme) for what it does.
 "@
 [IO.File]::WriteAllText($notes, $text)  # UTF-8 without BOM (Out-File would add one)
 & $gh release create "v$version" $zip --title "Hunter Tool $version" --notes-file $notes

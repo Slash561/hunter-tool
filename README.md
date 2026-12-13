@@ -1,6 +1,6 @@
 # Hunter Tool
 
-A toolbox for *theHunter: Call of the Wild* on Windows. **Single player only.**
+A toolbox for *theHunter: Call of the Wild* on Windows.
 
 - **Cheats** that work live while you play: add money, experience, skill points, perk points and
   weapon score (or reset them to 0), unlimited health, unlimited ammo, no sway, instant cooldown,
@@ -48,7 +48,7 @@ and logs.
 
 **Cheats**
 
-1. Start the game and load a single-player save. Wait until you are standing in the reserve.
+1. Start the game and load a save. Wait until you are standing in the reserve.
 2. In Hunter Tool, open **Cheats** and click **Connect**.
 3. Use the buttons and switches. **Undo** takes back the last change to a value.
 
@@ -98,7 +98,6 @@ the COTW Mod Builder.
 
 ## Safety
 
-- Use Hunter Tool in **single player only**. Don't connect while you play multiplayer.
 - A game update can move the places in the game's memory that Hunter Tool changes. Hunter Tool
   searches for them by pattern, so most updates don't break it. If one does, the affected cheat
   shows "Not available" instead of doing something wrong.

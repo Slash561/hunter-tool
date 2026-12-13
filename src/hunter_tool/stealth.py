@@ -18,7 +18,6 @@ The data is searched once per game start (up to a minute) and remembered with it
 original values in ``stealth-cache.json``. That way the tool can restore everything
 even after a crash while it was switched on.
 
-Single player only.
 """
 
 from __future__ import annotations

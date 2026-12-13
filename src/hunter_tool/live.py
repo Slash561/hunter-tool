@@ -5,8 +5,6 @@ Approach from the Cheat Engine table "theHunterCotW_F.CT" by Face007
 The game reads the money with the instruction  mov r8d,[r14+A0].  We briefly hook
 into this location, remember r14 (= player data) and restore the code right
 away. After that the values are read and written normally.
-
-Single player only.
 """
 
 from __future__ import annotations
